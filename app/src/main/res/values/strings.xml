@@ -42,6 +42,8 @@
     <string name="theme_setting_label">Dunkelmodus</string>
     <string name="theme_switch_content_description">Dunkelmodus umschalten</string>
     <string name="search_content_description">Suche</string>
+    <string name="preview_hint_count">%1$d Treffer</string>
+    <string name="preview_hint_count_scroll">%1$d Treffer · Wischen für mehr</string>
 </resources>
 
 

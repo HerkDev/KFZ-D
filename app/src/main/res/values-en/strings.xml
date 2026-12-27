@@ -42,4 +42,6 @@
     <string name="theme_setting_label">Dark mode</string>
     <string name="theme_switch_content_description">Toggle dark mode</string>
     <string name="search_content_description">Search</string>
+    <string name="preview_hint_count">%1$d matches</string>
+    <string name="preview_hint_count_scroll">%1$d matches · swipe for more</string>
 </resources>
