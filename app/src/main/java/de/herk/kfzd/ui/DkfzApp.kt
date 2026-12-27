@@ -4,6 +4,18 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.testTag
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import de.herk.kfzd.data.matcher.PlatePrefixSearch
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -99,6 +111,12 @@ private val TopBarBlue = DkfzTopBar
 private const val REFERENCE_CONTENT_WIDTH_PX = 1080f
 private const val MIN_CONTENT_SCALE = 0.65f
 
+/** Smallest number of matches for which the preview is shown: */
+internal const val PREVIEW_MIN_HITS = 2
+internal const val PLATE_PREVIEW_BAR_TAG = "platePreviewBar"
+internal const val PLATE_PREVIEW_HINT_TAG = "platePreviewHint"
+private val MinTouchTarget = 48.dp
+
 private data class DkfzScreenMetrics(
     val scale: Float,
 ) {
@@ -136,12 +154,21 @@ fun DkfzApp(
     val context = LocalContext.current
     val repository = remember(context) { GeographicalPlateRepository(context) }
     val matcher = remember { IdentifierMatcher(repository) }
+    val prefixSearch = remember { PlatePrefixSearch(repository) }
     val inputAdmission = remember { IdentifierInputAdmission(matcher) }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
     var inputBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
+    var previewBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
     var scaffoldOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    val previewHits = remember(query) { prefixSearch.searchOrEmpty(query) }
+    var previewDismissed by remember { mutableStateOf(false) }
+    val applyQuery = { candidate: String ->
+        previewDismissed = false
+        query = candidate
+        result = repository.findByIdentifier(candidate)
+    }
     LaunchedEffect(Unit) {
         if (query.isEmpty()) {
             withFrameNanos { }
@@ -196,7 +223,7 @@ fun DkfzApp(
                 val bounds = coordinates.boundsInRoot()
                 scaffoldOriginInRoot = Offset(bounds.left, bounds.top)
             }
-            .pointerInput(inputBoundsInRoot, scaffoldOriginInRoot) {
+            .pointerInput(inputBoundsInRoot, previewBoundsInRoot, scaffoldOriginInRoot) {
                 awaitPointerEventScope {
                     var downPosition: Offset? = null
                     while (true) {
@@ -212,7 +239,19 @@ fun DkfzApp(
                                     bounds.bottom - scaffoldOriginInRoot.y
                                 )
                             }
-                            if (inputBounds?.contains(downPosition!!) != true && inputBounds?.contains(change.position) != true) {
+                            val previewBounds = previewBoundsInRoot?.let { bounds ->
+                                Rect(
+                                    bounds.left - scaffoldOriginInRoot.x,
+                                    bounds.top - scaffoldOriginInRoot.y,
+                                    bounds.right - scaffoldOriginInRoot.x,
+                                    bounds.bottom - scaffoldOriginInRoot.y
+                                )
+                            }
+                            val keepsKeyboard = inputBounds?.contains(downPosition!!) == true ||
+                                inputBounds?.contains(change.position) == true ||
+                                previewBounds?.contains(downPosition!!) == true ||
+                                previewBounds?.contains(change.position) == true
+                            if (!keepsKeyboard) {
                                 focusManager.clearFocus()
                                 keyboardController?.hide()
                             }
@@ -296,8 +335,7 @@ fun DkfzApp(
                                         onValueChange = { value ->
                                             val candidate = value.uppercase()
                                             if (inputAdmission.accepts(query, candidate)) {
-                                                query = candidate
-                                                result = repository.findByIdentifier(query)
+                                                applyQuery(candidate)
                                             }
                                         },
                                         modifier = Modifier
@@ -330,8 +368,17 @@ fun DkfzApp(
                                             imeAction = ImeAction.Done
                                         ),
                                         keyboardActions = KeyboardActions(
-                                            onDone = { focusManager.clearFocus() }
+                                            onDone = {
+                                                previewDismissed = true
+                                                focusManager.clearFocus()
+                                            }
                                         )
+                                    )
+                                    PlatePreview(
+                                        hits = if (previewDismissed) emptyList() else previewHits,
+                                        scale = metrics.scale,
+                                        onSelect = applyQuery,
+                                        onBoundsChange = { previewBoundsInRoot = it }
                                     )
                                     Spacer(modifier = Modifier.height(metrics.dp(32f)))
                                     SearchResult(
@@ -471,6 +518,120 @@ private fun HamburgerIcon(metrics: DkfzScreenMetrics) {
         val end = size.width * 0.85f
         for (position in listOf(0.25f, 0.5f, 0.75f)) {
             drawLine(Color.White, Offset(start, size.height * position), Offset(end, size.height * position), stroke, StrokeCap.Round)
+        }
+    }
+}
+
+@Composable
+internal fun PlatePreview(
+    hits: List<String>,
+    onSelect: (String) -> Unit,
+    onBoundsChange: (Rect?) -> Unit,
+    modifier: Modifier = Modifier,
+    minHits: Int = PREVIEW_MIN_HITS,
+    scale: Float = 1f
+) {
+    if (hits.isEmpty() || hits.size < minHits) return
+    val metrics = remember(scale) { DkfzScreenMetrics(scale) }
+    Column(modifier = modifier) {
+        Spacer(modifier = Modifier.height(metrics.dp(8f)))
+        PlatePreviewBar(
+            hits = hits,
+            metrics = metrics,
+            onSelect = onSelect,
+            onBoundsChange = onBoundsChange
+        )
+    }
+}
+
+@Composable
+private fun PlatePreviewBar(
+    hits: List<String>,
+    metrics: DkfzScreenMetrics,
+    onSelect: (String) -> Unit,
+    onBoundsChange: (Rect?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    val frameShape = RoundedCornerShape(metrics.dp(12f))
+    val blockShape = RoundedCornerShape(metrics.dp(8f))
+
+    DisposableEffect(Unit) {
+        onDispose { onBoundsChange(null) }
+    }
+
+    val listState = rememberLazyListState()
+    val isScrollable by remember(listState) {
+        derivedStateOf { listState.canScrollForward || listState.canScrollBackward }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { onBoundsChange(it.boundsInRoot()) }
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(MinTouchTarget)
+                .testTag(PLATE_PREVIEW_BAR_TAG)
+                .border(1.dp, colors.outline, frameShape)
+                .clip(frameShape)
+                .background(colors.surface)
+        ) {
+            LazyRow(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = metrics.dp(4f)),
+                horizontalArrangement = Arrangement.spacedBy(metrics.dp(4f)),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(hits, key = { it }) { identifier ->
+                    val blockWidth = (metrics.dp(24f) + metrics.dp(12f) * identifier.length)
+                        .coerceAtLeast(MinTouchTarget)
+                    Box(
+                        modifier = Modifier
+                            .widthIn(min = MinTouchTarget)
+                            .height(MinTouchTarget)
+                            .clickable(role = Role.Button) { onSelect(identifier) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        // The block grows with its text, so long identifiers and large fonts are never cut off.
+                        Box(
+                            modifier = Modifier
+                                .widthIn(min = blockWidth)
+                                .height(40.dp)
+                                .clip(blockShape)
+                                .background(colors.primaryContainer)
+                                .padding(horizontal = metrics.dp(8f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = identifier,
+                                fontSize = metrics.sp(16f),
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onPrimaryContainer,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .padding(top = metrics.dp(2f).coerceAtLeast(2.dp))
+                .clearAndSetSemantics { testTag = PLATE_PREVIEW_HINT_TAG }
+        ) {
+            Text(
+                text = stringResource(
+                    if (isScrollable) R.string.preview_hint_count_scroll else R.string.preview_hint_count,
+                    hits.size
+                ),
+                fontSize = metrics.sp(12f),
+                color = colors.onSurfaceVariant
+            )
         }
     }
 }
